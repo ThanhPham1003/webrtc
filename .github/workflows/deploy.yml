@@ -1,0 +1,133 @@
+name: Deploy to AWS EC2
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      deploy_tag:
+        description: 'Docker tag to deploy (defaults to latest on branches, tag name on release)'
+        required: false
+      port:
+        description: 'Host port to expose app on EC2'
+        default: '80'
+        required: false
+
+env:
+  DOCKERHUB_USERNAME: chithanh1999
+  IMAGE_NAME: webrtc
+  REGISTRY: docker.io
+
+jobs:
+  build-push-deploy:
+    name: Build, Push, and Deploy
+    runs-on: ubuntu-latest
+    environment: production
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+
+    - name: Log in to Docker Hub
+      uses: docker/login-action@v3
+      with:
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+    - name: Extract Docker metadata
+      id: meta
+      uses: docker/metadata-action@v5
+      with:
+        images: ${{ env.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}
+        tags: |
+          type=ref,event=branch
+          type=semver,pattern={{version}}
+          type=semver,pattern={{major}}.{{minor}}
+          type=raw,value=latest,enable={{is_default_branch}}
+
+    - name: Build and push Docker image
+      uses: docker/build-push-action@v5
+      with:
+        context: .
+        file: ./dockerfile-app
+        push: true
+        tags: ${{ steps.meta.outputs.tags }}
+        labels: ${{ steps.meta.outputs.labels }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+        platforms: linux/amd64
+
+    - name: Resolve image tag for deploy
+      id: resolve
+      run: |
+        if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ github.event.inputs.deploy_tag }}" ]; then
+          TAG="${{ github.event.inputs.deploy_tag }}"
+        elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+          TAG="${GITHUB_REF#refs/tags/}"
+        elif [[ "${{ github.ref_name }}" == "main" || "${{ github.ref_name }}" == "master" ]]; then
+          TAG="latest"
+        else
+          TAG="${{ github.ref_name }}"
+        fi
+        echo "tag=$TAG" >> $GITHUB_OUTPUT
+        echo "Resolved tag: $TAG"
+
+    - name: Deploy to EC2 via SSH
+      uses: appleboy/ssh-action@v1.0.3
+      env:
+        DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        IMAGE: ${{ env.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}
+        TAG: ${{ steps.resolve.outputs.tag }}
+        CONTAINER_NAME: chat-app-webrtc
+        HOST_PORT: ${{ github.event.inputs.port || '80' }}
+        REMOTE_ENV_FILE: ${{ secrets.REMOTE_ENV_FILE || '/opt/chat-app/.env' }}
+      with:
+        host: ${{ secrets.EC2_HOST }}
+        username: ${{ secrets.EC2_USER }}
+        key: ${{ secrets.EC2_SSH_KEY }}
+        script_stop: true
+        script: |
+          set -e
+          echo "Logging into Docker registry..."
+          echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+
+          echo "Creating Docker network if not exists..."
+          docker network inspect chat-net >/dev/null 2>&1 || docker network create chat-net
+
+          echo "Pulling image $IMAGE:$TAG ..."
+          docker pull $IMAGE:$TAG
+
+          echo "Stopping previous container if running..."
+          docker rm -f $CONTAINER_NAME >/dev/null 2>&1 || true
+
+          echo "Ensuring env file exists at $REMOTE_ENV_FILE ..."
+          if [ ! -f "$REMOTE_ENV_FILE" ]; then
+            echo "REMOTE_ENV_FILE not found: $REMOTE_ENV_FILE"
+            echo "Create it on EC2 with your secrets, e.g.:"
+            echo "POSTGRES_HOST=...\nPOSTGRES_PORT=5432\nPOSTGRES_USER=postgres\nPOSTGRES_PASSWORD=...\nPOSTGRES_DB=chat_app\nAPP_HTTP_SERVER=:8080\nAPP_REQUEST_TIMEOUT=30\nBASIC_AUTH_USER=admin\nBASIC_AUTH_SECRET=password\nLANGUAGE_CONFIG=cmd/app/config/languages/error_message.vi.toml" > /tmp/vars.txt
+            cat /tmp/vars.txt
+            exit 1
+          fi
+
+          echo "Starting new container..."
+          docker run -d \
+            --name $CONTAINER_NAME \
+            --restart unless-stopped \
+            --network chat-net \
+            -p $HOST_PORT:8080 \
+            --env-file $REMOTE_ENV_FILE \
+            $IMAGE:$TAG
+
+          echo "Deployment completed. Verifying health..."
+          sleep 5
+          curl -fsS http://localhost:$HOST_PORT/chat/v1/ping || (docker logs --tail=200 $CONTAINER_NAME && exit 1)
+
+    - name: Post-deploy info
+      run: |
+        echo "✅ Deployed image: ${{ env.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}:${{ steps.resolve.outputs.tag }}"
+        echo "URL: http://<EC2_PUBLIC_IP>:${{ github.event.inputs.port || '80' }}/chat/v1/ping"

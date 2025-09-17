@@ -1,0 +1,47 @@
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15-alpine
+    container_name: chat-app-postgres
+    environment:
+      POSTGRES_DB: chat_app
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Chat Application
+  app:
+    build:
+      context: .
+      dockerfile: dockerfile-app
+    container_name: chat-app-webrtc
+    ports:
+      - "8080:8080"
+    environment:
+      - APP_HTTP_SERVER=:8080
+      - APP_REQUEST_TIMEOUT=30
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=password
+      - POSTGRES_DB=chat_app
+      - LANGUAGE_CONFIG=cmd/app/config/languages/error_message.vi.toml
+      - BASIC_AUTH_USER=admin
+      - BASIC_AUTH_SECRET=password
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres_data:

@@ -1,0 +1,14 @@
+[Test.Msg]
+description = "test messsage without param"
+other = "This is a message."
+
+[Test.MsgWithParam]
+description = "test messsage with param"
+other = "This is a message  {{.param}}."
+
+[Code_200]
+other = "Success"
+[Code_40003000]
+other = "Request invalid"
+[Code_50003000]
+other = "Internal server error"
